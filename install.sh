@@ -7,7 +7,7 @@ if [[ $(uname -sm) != 'Linux x86_64' || $EUID == 0 ]] || ! command -v apt-get >/
 fi
 
 missing=()
-for pkg in ca-certificates curl xz-utils python3 python3-gi gir1.2-gtk-3.0 gir1.2-handy-1 \
+for pkg in ca-certificates curl squashfs-tools python3 python3-gi gir1.2-gtk-3.0 gir1.2-handy-1 gtk-update-icon-cache \
     gir1.2-ayatanaappindicator3-0.1 gir1.2-webkit2-4.1 librsvg2-common libsecret-tools libstdc++6 libgomp1; do
     if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || :) != 'install ok installed' ]]; then
         missing+=("$pkg")
@@ -40,30 +40,34 @@ if [[ ! -x "$root/$control/bin/strata" ]]; then
 fi
 "$root/$control/bin/strata" --version
 
-node="$root/node-24.22.3"
-if [[ -x "$node/bin/node" ]]; then
-    export PATH="$node/bin:$PATH"
-elif ! command -v npm >/dev/null || ! node -e '
-    const [a,b,c] = process.versions.node.split(".").map(Number);
-    process.exit((a===24 && (b>22 || b===22 && c>=3)) || a>26 || (a===26 && (b>13 || b===13 && c>=1)) ? 0 : 1)' 2>/dev/null; then
-    echo "Installing private Node.js..."
-    fetch https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
-        4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
-    mkdir "$tmp/node"
-    tar -xJf "$tmp/archive" --strip-components=1 -C "$tmp/node"
-    mv -T "$tmp/node" "$node"
-    export PATH="$node/bin:$PATH"
+web="$root/web-0.2.38"
+if [[ ! -d "$web" ]]; then
+    echo "Installing Strata Web and its project tools..."
+    fetch https://github.com/Niko1221/Strata/releases/download/v0.2.38/Strata-0.2.38-linux-x86_64.AppImage \
+        d4bb66ca60cc14f4697039d44df42fa4d85a85da9a80f2fcfeee2b9789241759
+    # This release's SquashFS offset. Extract only the production npm app and its matched runtimes.
+    unsquashfs -no-progress -offset 944632 -d "$tmp/web" "$tmp/archive" usr/lib/Strata/{host,node,harness}
+    bundle="$tmp/web/usr/lib/Strata"
+    "$bundle/node/node" --version
+    test -s "$bundle/host/dist/index.html"
+    test -s "$bundle/harness/BUNDLE.json"
+    mv -T "$bundle" "$web"
 fi
-ln -sfn "$(command -v node)" "$root/node"
-if ! cmp -s package-lock.json "$root/harness/package-lock.json" || [[ ! -x "$root/harness/node_modules/.bin/dsh" ]]; then
-    echo "Installing DeepSeek Harness..."
-    mkdir "$tmp/harness"
-    cp package*.json "$tmp/harness/"
-    npm ci --prefix "$tmp/harness" --ignore-scripts --no-audit --no-fund
-    "$tmp/harness/node_modules/.bin/dsh" --version
-    if [[ -d "$root/harness" ]]; then mv "$root/harness" "$tmp/old"; fi
-    mv "$tmp/harness" "$root/harness"
+
+opencode="$root/opencode-2.6.7"
+if [[ ! -x "$opencode" ]]; then
+    echo "Installing OpenCode Web..."
+    fetch https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-linux-x64-baseline.tar.gz \
+        528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217
+    tar -xzf "$tmp/archive" -C "$tmp" opencode
+    "$tmp/opencode" --version
+    mv "$tmp/opencode" "$opencode"
 fi
-install -m 600 stratai/*.py "$root/"
+icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+install -d "$icons/scalable/apps"
+install -m 644 icons/*.svg "$icons/scalable/apps/"
+gtk-update-icon-cache --force --ignore-theme-index "$icons"
+install -m 600 stratai/*.py stratai/*.mjs "$root/"
 /usr/bin/python3 "$root/desktop.py"
+rm -f -- "$root/harness.py"
 echo "Installed. Open StratAI from the application menu to choose models and confirm access."

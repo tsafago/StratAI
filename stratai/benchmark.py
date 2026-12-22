@@ -70,6 +70,7 @@ def score(report):
 def measure(c):
     if not c.confirm():
         raise RuntimeError("Model stopped before benchmarking.")
+    c.notify("Checking the short answer...")
     result = api(c.record, "/v1/chat/completions", c.key, {
         "model": c.record["expected"], "temperature": 0, "max_tokens": 64,
         "chat_template_kwargs": {"enable_thinking": False},
@@ -78,9 +79,27 @@ def measure(c):
         raise RuntimeError("The model failed the short answer check. No changes applied.")
     with tempfile.TemporaryDirectory(dir=c.run) as tmp:
         out = Path(tmp) / "bench"
+        progress = out / "progress.json"
+        last = None
+
+        def update():
+            nonlocal last
+            if not progress.exists():
+                return
+            record = json.loads(progress.read_text())
+            kind = record["current_phase"]
+            phases = record["planned_phases"]
+            index = record["completed_phases"]
+            if not kind or index == last or kind not in ("warmup", "serial", "mixed"):
+                return
+            last = index
+            phase = "Warming up" if kind == "warmup" else (
+                f"{kind.title()} · round {phases[:index].count(kind) + 1} of {phases.count(kind)}")
+            c.notify(phase)
+
         c.cli("bench", "run", "--suite", "serving-smoke", "--repeat", "3", "--concurrency", "2",
               "--profile", "launch-" + c.record["preset"], "--require-managed-match",
-              "--credential-env", "STRATAI_KEY", "--out", str(out), timeout=1800)
+              "--credential-env", "STRATAI_KEY", "--out", str(out), timeout=1800, tick=update)
         return score(json.loads((out / "results.json").read_text()))
 
 
@@ -102,20 +121,23 @@ def compare(c):
     best = None
     lines = []
     try:
+        c.notify("Baseline")
         c.load(name, cfg=local)
-        c.notify("Measuring the baseline...")
         base = measure(c)
         lines.append("Baseline: " + base.show())
-        for option in options:
+        c.notify(lines[-1])
+        for i, option in enumerate(options, 1):
+            c.notify(f"Candidate {i} of {len(options)} · " + LABELS[option])
             c.load(name, cfg=local, option=option)
-            c.notify("Measuring " + LABELS[option] + "...")
             candidate = measure(c)
             lines.append(LABELS[option] + ": " + candidate.show())
+            c.notify(lines[-1])
             if candidate.better(base) and (not best or candidate.rate > best[1].rate):
                 best = (option, candidate)
         if c.cancel.is_set():
             raise Cancelled("Cancelled.")
     finally:
+        c.notify("Restoring the original model...")
         c.cancel.clear()
         c.load(name)
     return "\n".join(lines), best[0] if best else None

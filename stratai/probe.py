@@ -10,7 +10,8 @@ import sys
 
 sys.path.insert(0, os.getcwd())
 from strata_cli.launch.catalog import Catalog
-from strata_control import gpu_fit, qwen4_family, qwen4_fit, shape_engine
+from strata_cli.launch import settings as launch
+from strata_control import glimmer_family, gpu_fit, qwen4_family, qwen4_fit, shape_engine
 
 
 def memory_free():
@@ -53,17 +54,22 @@ def inventory():
         if g.get("vendor") == "amd" and not os.access("/dev/kfd", os.R_OK | os.W_OK):
             g["problem"] = "Check /dev/kfd access and render/video group membership."
     models = {}
+    efforts = {launch.QWEN4_FAMILY: qwen4_family.EFFORTS, "ling-3.2-air": launch.THINKING_MODES,
+               "nemochonk": ("off", "low", "high", "xhigh"), "glimmer": glimmer_family.REASONING_LEVELS}
     for row in catalog.rows(comp.raw):
         family, build = row.family, row.model
         quant = qwen4_family.GGUF_QUANTS.get(build, {}) if family == "qwen4-35b-a3b" else {}
         models[row.id] = dict(family=family, build=build, label=f"{row.family_title} {build}",
+                              contexts=catalog.contexts_for(family, build), efforts=efforts.get(family, ()),
                               installed=row.installed, expected=catalog.model_name_of(family, build),
                               path=str(catalog.data_dir_for(family, build)), extra=quant.get("extra_gb", 0))
     fit = {}
     for g in comp.gpus:
         if g.get("usable", True):
-            fit[f"{g['vendor']}:{g['index']}"] = qwen4_fit.gguf_plan(
-                g.get("vram_gb"), comp.ram_gb, ctx=32768, build="GSQ-RCO-Q4_K_S", unified=g.get("uma", False))
+            fit[f"{g['vendor']}:{g['index']}"] = {
+                ctx: qwen4_fit.gguf_plan(g.get("vram_gb"), comp.ram_gb, ctx=ctx,
+                                         build="GSQ-RCO-Q4_K_S", unified=g.get("uma", False))
+                for ctx in catalog.contexts_for(launch.QWEN4_FAMILY, "GSQ-RCO-Q4_K_S")}
     engines = {shape: shape_engine.newest_version(shape) for shape in shape_engine.installed_shapes()}
     return dict(models=models, devices=choices, cards=comp.gpus, vendor=comp.engine_vendor, engines=engines,
                 ram=comp.ram_gb, available=comp.raw.get("ram_available_gb"), fit=fit,

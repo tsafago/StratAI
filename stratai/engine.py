@@ -10,16 +10,17 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 
-from desktop import INK, QWEN, ROOT, secret, write
-from harness import Harness, profile
+from desktop import DEFAULT_CONTEXT, GLIMMER, QWEN, ROOT, secret, write
+from opencode import OpenCode, profile
+from web import StrataWeb
 
 
 CONTROL = ROOT / "strata-0.2.38"
 FEED = "https://github.com/Niko1221/Strata/releases/download/v0.2.38/strata-feed.json"
-CONTEXT = 32768
 
 
 class Cancelled(RuntimeError):
@@ -93,7 +94,7 @@ def require_space(disks):
             raise RuntimeError("Not enough disk space. " + estimate(disks))
 
 
-def command(args, cwd, env, cancel, timeout, plain=False):
+def command(args, cwd, env, cancel, timeout, plain=False, tick=None):
     with subprocess.Popen(args, cwd=cwd, env=env, text=True, errors="replace", stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
         deadline = time.monotonic() + timeout
@@ -103,6 +104,8 @@ def command(args, cwd, env, cancel, timeout, plain=False):
                 break
             except subprocess.TimeoutExpired:
                 if not cancel.is_set() and time.monotonic() < deadline:
+                    if tick:
+                        tick()
                     continue
                 os.killpg(proc.pid, signal.SIGINT)
                 try:
@@ -133,7 +136,7 @@ class Controller:
     def __init__(self, cfg, notify):
         self.cfg, self.notify = cfg, notify
         self.cancel = threading.Event()
-        self.harness = Harness()
+        self.services = {"opencode": OpenCode(), "strata": StrataWeb()}
         self.active = self.record = None
         self.info = {}
         self.key = ""
@@ -151,20 +154,36 @@ class Controller:
                         STRATA_LAUNCH_PRESET_DIR=str(self.run / "presets"),
                         STRATA_RUNTIME_DIR=str(self.run / "runtime"))
 
-    def cli(self, *args, plain=False, timeout=120, cleanup=False):
+    def cli(self, *args, plain=False, timeout=120, cleanup=False, tick=None):
         env = {**self.env, "STRATAI_KEY": self.key}
         if "--gpu" in args:
             # --backend persists a choice in Strata's shared settings. Scope it to this process instead.
             vendor = self.cfg["device"].split(":")[0]
             env["STRATA_ENGINE_BACKEND"] = {"amd": "hip", "nvidia": "cuda", "intel": "sycl"}[vendor]
-        return command([str(CONTROL / "bin/strata"), *args, *([] if plain else ["--output", "json"])],
-                       CONTROL, env,
-                       threading.Event() if cleanup else self.cancel, timeout, plain)
+        argv = [*args, *([] if plain else ["--output", "json"])]
+        if "--save-preset" in args:
+            with tempfile.TemporaryDirectory(dir=self.run) as directory:
+                progress = Path(directory) / "progress.json"
+                previous = None
+
+                def update():
+                    nonlocal previous
+                    if progress.exists():
+                        event = json.loads(progress.read_text())
+                        if event != previous:
+                            self.notify(*event)
+                            previous = event
+
+                return command([CONTROL / "python/bin/python3", "-s", ROOT / "launch.py", progress, *argv],
+                               CONTROL, env, self.cancel, timeout, tick=update)
+        return command([CONTROL / "bin/strata", *argv], CONTROL, env,
+                       threading.Event() if cleanup else self.cancel, timeout, plain, tick)
 
     def probe(self):
         self.info = command([str(CONTROL / "python/bin/python3"), str(ROOT / "probe.py")],
                             CONTROL, self.env, self.cancel, 90)
-        for model, label in ((QWEN, "Qwen4-35B-A3B GSQ-RCO-Q4_K_S"), (INK, "Inkling-2-Mini SQ-10")):
+        for model, label in ((QWEN, "Qwen4-35B-A3B GSQ-RCO-Q4_K_S"),
+                             (GLIMMER, "Muse-Glimmer 1.5 30B GSQ-RCO-IQ2_XS")):
             if model in self.info["models"]:
                 self.info["models"][model]["label"] = label
 
@@ -173,17 +192,31 @@ class Controller:
             raise RuntimeError(f"{name} is unavailable in this Strata catalog. Choose another model.")
         return self.info["models"][name]
 
-    def fingerprint(self, name):
+    def inference(self, name, cfg):
+        model = self.model(name)
+        choices = model["contexts"]
+        saved = cfg["inference"].get(name, {})
+        context = saved.get("context", max(n for n in choices if n <= DEFAULT_CONTEXT))
+        effort = saved.get("effort")
+        if context not in choices or (effort is not None and effort not in model["efforts"]):
+            raise ValueError("Unsupported context or thinking level. Review the model settings.")
+        return context, effort
+
+    def fingerprint(self, name, cfg=None):
+        cfg = cfg or self.cfg
         cards = [[g.get(k) for k in ("vendor", "index", "name", "arch", "driver", "vram_gb")]
                  for g in self.info["cards"]]
-        identity = [name, self.cfg["device"], cards, self.info["cpu"], self.info["ram"], self.info.get("engines"),
-                    self.info["kernel"], socket.gethostname(), CONTROL.name, CONTEXT]
+        identity = [name, cfg["device"], cards, self.info["cpu"], self.info["ram"], self.info.get("engines"),
+                    self.info["kernel"], socket.gethostname(), CONTROL.name, *self.inference(name, cfg)]
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     def launch_args(self, name, cfg, option=None):
         m = self.model(name)
+        context, effort = self.inference(name, cfg)
         args = ["launch", "--no-tui", "--yes", "--family", m["family"], "--model", m["build"],
-                "--port", str(cfg["port"]), "--context", str(CONTEXT), "--parallel", "1", "--feed", FEED]
+                "--port", str(cfg["port"]), "--context", str(context), "--parallel", "1", "--feed", FEED]
+        if effort:
+            args += ["--thinking" if m["family"] == "ling-3.2-air" else "--effort", effort]
         endpoint(cfg)
         host = cfg["host"]
         if host in ("0.0.0.0", "127.0.0.1"):
@@ -201,11 +234,12 @@ class Controller:
                 raise RuntimeError("Selected graphics cards are unavailable. Choose Automatic in Strata settings.")
             args += ["--gpu", cfg["device"].split(":")[1]]
         if option is None:
-            option = cfg["tuning"].get(self.fingerprint(name))
+            option = cfg["tuning"].get(self.fingerprint(name, cfg))
         if option == "prefill":
             args += ["--set", "prefill=2048"]
         elif option == "draft":
-            args += ["--drafting", "off"]
+            sidecar = m["family"] in ("glimmer", "nemochonk", "ling-3.2-air", "qwen4-35b-a3b")
+            args += ["--mtp" if sidecar else "--drafting", "off"]
         elif option == "rdna2":
             args += ["--set", "STRATA_RDNA2_PERF=0"]
         return args
@@ -216,6 +250,10 @@ class Controller:
         if (plan["model"]["family"], plan["model"]["model"]) != (model["family"], model["build"]):
             raise RuntimeError("Strata selected a different build. Launch cancelled.")
         settings = plan["settings"]
+        context, effort = self.inference(name, cfg)
+        field = "thinking" if model["family"] == "ling-3.2-air" else "effort"
+        if settings["context"] != context or (effort and settings.get(field) != effort):
+            raise RuntimeError("Strata planned a different context or thinking level. Review model settings.")
         host = {"local": "127.0.0.1", "lan": "0.0.0.0", "address": settings["listen"]}.get(settings["access"])
         if (host, settings["port"], settings["no_key"]) != (cfg["host"], cfg["port"], not cfg["key"]):
             raise RuntimeError("Strata planned a different address or authentication mode. Launch cancelled.")
@@ -238,11 +276,12 @@ class Controller:
         if not health.get("loaded"):
             return False
         models = api(cfg, "/v1/models", self.key)["data"]
+        loaded = next((m for m in models if m["id"] == expected and m.get("status", {}).get("value") == "loaded"
+                       and not m.get("alias_of")), None)
         if (health.get("service") != "strata" or health.get("model") != expected
-                or health.get("api_key") != cfg["key"]
-                or not any(m["id"] == expected and m.get("status", {}).get("value") == "loaded"
-                           and not m.get("alias_of") for m in models)):
+                or health.get("api_key") != cfg["key"] or not loaded):
             raise RuntimeError("Strata returned the wrong model or authentication mode.")
+        self.output_limit = loaded.get("limit", {}).get("output")
         self.health = health
         self.active = cfg["name"]
         return True
@@ -262,7 +301,8 @@ class Controller:
         raise RuntimeError("The previous model is no longer serving. Select a model to reload it.")
 
     def stop(self):
-        self.harness.stop()
+        for service in self.services.values():
+            service.stop()
         if not self.record:
             return
         self.notify("Unloading model...")
@@ -302,6 +342,7 @@ class Controller:
             result = self.cli(*args, "--save-preset", preset, timeout=86400)
             if result.get("serving") is False or result.get("profile") != "launch-" + preset or result.get("reused"):
                 raise RuntimeError(result.get("message") or "Strata did not start a new owned server.")
+            self.notify("Checking model readiness...")
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
                 if self.cancel.is_set():
@@ -326,11 +367,16 @@ class Controller:
         if first:
             self.load(first, approved=True)
 
-    def open_harness(self):
+    def open_web(self, mode):
         if not self.active or not self.confirm():
             raise RuntimeError("Choose a model in Models first.")
         host, port = endpoint(self.record)
-        rows = profile(f"http://{host}:{port}", self.record["expected"],
-                       self.health["max_context"], self.health.get("images"))
-        self.notify("Opening DeepSeek Harness...")
-        return self.harness.start(rows, self.key, self.cancel)
+        url = f"http://{host}:{port}"
+        service = self.services[mode]
+        service.stop()
+        if mode == "strata":
+            return service.start(url, self.active, self.model(self.active)["label"], self.health, self.key, self.cancel)
+        _, effort = self.inference(self.active, self.cfg)
+        config = profile(url, self.record["expected"], self.health["max_context"],
+                         self.health.get("images") is True, self.output_limit, self.model(self.active)["efforts"], effort)
+        return service.start(config, self.key, self.cancel)

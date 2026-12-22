@@ -13,15 +13,17 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "stratai"))
 
 import benchmark
-from desktop import DEFAULTS, QWEN, INK, secret
+from desktop import DEFAULTS, GLIMMER, QWEN, INK, secret, settings
 from engine import Cancelled, Controller, command, require_space, space
+from launch import transfer
+from opencode import environment, profile
 
 
 class Endpoint(BaseHTTPRequestHandler):
     def do_GET(self):
         model = self.server.model
         if self.path == "/health":
-            body = dict(loaded=self.server.loaded, service="strata", model=model, api_key=False, max_context=32768)
+            body = dict(loaded=self.server.loaded, service="strata", model=model, api_key=False, max_context=self.server.context)
         else:
             body = {"data": [{"id": self.server.listed, "status": {"value": "loaded"}}]}
         self.send_response(200)
@@ -45,6 +47,7 @@ class Fake(Controller):
                          cpu={}, ram=64, cards=[], vendor=None, kernel="linux")
         for n, build in [(INK, "SQ-10"), (QWEN, "GSQ-RCO-Q4_K_S")]:
             self.info["models"][n] = dict(family=n.removesuffix("-" + build.lower()), build=build,
+                                          contexts=[8192, 32768, 262144], efforts=["low", "xhigh"] if n == QWEN else [],
                                           label=n, expected=n, path=str(self.run), extra=0, installed=True)
 
     def cli(self, *args, **kwargs):
@@ -63,15 +66,19 @@ class Fake(Controller):
         name = INK if build == "SQ-10" else QWEN
         port = int(args[args.index("--port") + 1])
         access = args[args.index("--access") + 1]
+        context = int(args[args.index("--context") + 1])
+        effort = args[args.index("--effort") + 1] if "--effort" in args else None
         if "--plan" in args:
             return {"plan": {"model": {"family": self.model(name)["family"], "model": build},
-                             "settings": dict(access=access, port=port, listen=None, no_key="--no-api-key" in args),
+                             "settings": dict(access=access, port=port, listen=None, no_key="--no-api-key" in args,
+                                              context=context, effort=effort),
                              "download": {"gb": int(self.missing), "parts": [], "engine_usable": True}}}
         host = "127.0.0.1" if access == "local" else "0.0.0.0"
         self.events.append(("start", name, host))
         self.row = dict(profile="launch-" + args[args.index("--save-preset") + 1], state="ready", port=port, host=host)
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Endpoint)
         self.server.loaded = True
+        self.server.context = context
         self.server.model = name
         self.server.listed = "other" if self.wrong else name
         threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True).start()
@@ -183,6 +190,58 @@ class ControllerTests(unittest.TestCase):
         key = c.fingerprint(QWEN)
         c.cfg["device"] = "amd:0"
         self.assertNotEqual(key, c.fingerprint(QWEN))
+
+    def test_per_model_context_effort_and_web_limits(self):
+        c = self.c
+        old = c.fingerprint(QWEN)
+        for name in (QWEN, INK):
+            self.assertEqual(c.plan(name, c.cfg)["settings"]["context"], 262144)
+        c.cfg["inference"] = {QWEN: dict(context=32768, effort="xhigh")}
+        self.assertNotEqual(old, c.fingerprint(QWEN))
+        self.assertEqual(c.plan(QWEN, c.cfg)["settings"]["effort"], "xhigh")
+        self.assertEqual(c.inference(INK, c.cfg), (262144, None))
+        c.load(QWEN)
+        with patch.object(c.services["strata"], "start") as start:
+            c.open_web("strata")
+            self.assertEqual(start.call_args.args[:2], (f"http://127.0.0.1:{c.cfg['port']}", QWEN))
+            self.assertEqual(start.call_args.args[3]["max_context"], 32768)
+        with patch.object(c.services["opencode"], "start") as start:
+            c.open_web("opencode")
+            config = start.call_args.args[0]
+            self.assertTrue(config["compaction"]["auto"])
+            limits = config["providers"]["strata"]["models"][QWEN]["limit"]
+            self.assertEqual(limits, dict(context=32768, input=24576, output=8192))
+        c.cfg["inference"][INK] = dict(context=32768, effort="low")
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            c.load(INK)
+        self.assertTrue(c.confirm())
+        config = profile("http://127.0.0.1:8080", INK, 262144, output=16000)
+        self.assertEqual(config["providers"]["strata"]["models"][INK]["limit"]["output"], 16000)
+        env = environment(config, "test-value", c.run)
+        self.assertNotIn("test-value", env["OPENCODE_CONFIG_CONTENT"])
+
+    def test_upgrade_preserves_custom_list_and_sign_in_choices(self):
+        path = self.c.run / "settings.json"
+        with patch("desktop.SETTINGS", path):
+            for initial, models, expected in [(None, [QWEN, INK], [QWEN, GLIMMER]),
+                                               (INK, [QWEN, INK], [QWEN, INK]),
+                                               (None, [INK], [INK])]:
+                path.write_text(json.dumps(dict(setup=True, startup=False, initial=initial, models=models)))
+                cfg = settings()
+                self.assertEqual((cfg["models"], cfg["startup"], cfg["initial"]), (expected, False, initial))
+
+    def test_resumed_transfer_counts_completed_ranges_not_sparse_length(self):
+        root = self.c.run
+        (root / "first").write_bytes(b"1" * 100)
+        with (root / "second.part").open("wb") as part:
+            part.truncate(900)
+        job = {"files": [dict(path=str(root / "first"), bytes=100), dict(path=str(root / "second"), bytes=900)]}
+        self.assertEqual(transfer({}, job, lambda _: 200, lambda _: 0)[2], 30)
+        event = {"download": dict(file="second", done_gb=400 / 1e9)}
+        self.assertEqual(transfer(event, job, lambda _: 200, lambda _: 0)[2], 50)
+        (root / "second.part").rename(root / "second")
+        self.assertEqual(transfer({}, job, lambda _: 0, lambda _: 0)[2], 100)
+        self.assertIsNone(transfer({}, {}, lambda _: None, lambda _: 0))
 
     def test_benchmark_restores_baseline_on_cancel(self):
         c = self.c
